@@ -151,9 +151,9 @@ period — at sampled coastal model points, alongside FEMA's regulatory flood el
   in HEC-RAS).
 - **TC Compound AEP** — surge + discharge + wind + rainfall runoff (10,000 runs, optimally sampled,
   ran on HEC-RAS).
-- **Non-TC AEP** — synthetic non-tropical events (rainfall, discharge, coastal stage), run on
+- **Non-TC Compound AEP** — synthetic non-tropical events (rainfall, discharge, coastal stage), run on
   HEC-RAS per subregion; each point uses its own subregion.
-- **Combined AEP** — TC Compound and Non-TC combined as independent sources into one annual
+- **Combined Compound AEP** — TC Compound and Non-TC Compound combined as independent sources into one annual
   exceedance curve.
 
 **FEMA Flood Zones** (layer control, top-right of the map) shows A/V zone extents with a BFE range;
@@ -186,11 +186,11 @@ period — at sampled coastal model points, alongside FEMA's regulatory flood el
   basis. 645 storms x 500 rainfall realizations x 5 soil moisture conditions = 1,612,500 scenarios,
   optimally sampled down to 10,000 runs.
 
-- **Non-TC AEP** — synthetic non-tropical events (frontal and convective rainfall, river discharge,
+- **Non-TC Compound AEP** — synthetic non-tropical events (frontal and convective rainfall, river discharge,
   coastal stage), run on HEC-RAS separately for each of the four subregions (West, Central,
   Southeast, Northeast). Each point shows the curve of the subregion it lies in.
 
-- **Combined AEP** — TC Compound and Non-TC treated as independent sources: the annual chance of
+- **Combined Compound AEP** — TC Compound and Non-TC Compound treated as independent sources: the annual chance of
   exceeding a water level is 1 − (1 − P<sub>TC</sub>) × (1 − P<sub>Non-TC</sub>). It is never below
   either curve and mostly follows TC at the longer return periods.
 
@@ -212,8 +212,8 @@ st.markdown(
 **TC** = Tropical Cyclone; **Non-TC** = non-tropical events. Click a point on the map to compare:
 - **TC Surge AEP (CPRA)** — surge + discharge + wind + no rainfall (645 CPRA ADCIRC storms rerun in HEC-RAS)
 - **TC Compound AEP** — surge + discharge + wind + rainfall runoff (10,000 runs, optimally sampled, ran on HEC-RAS)
-- **Non-TC AEP** — synthetic non-tropical events (rainfall, discharge, coastal stage), run on HEC-RAS per subregion
-- **Combined AEP** — TC Compound and Non-TC combined as independent sources (dashed)
+- **Non-TC Compound AEP** — synthetic non-tropical events (rainfall, discharge, coastal stage), run on HEC-RAS per subregion
+- **Combined Compound AEP** — TC Compound and Non-TC Compound combined as independent sources (dashed)
 """
 )
 
@@ -412,8 +412,8 @@ COLOR_MAP = {
 LABEL_MAP = {
     "CPRA_Base": "TC Surge AEP (CPRA)",
     "LWI_TC_Base": "TC Compound AEP",
-    "LWI_NTC_Base": "Non-TC AEP",
-    "LWI_Combined_Base": "Combined AEP (TC + Non-TC)",
+    "LWI_NTC_Base": "Non-TC Compound AEP",
+    "LWI_Combined_Base": "Combined Compound AEP (TC + Non-TC)",
 }
 
 with col_plot, st.container(key="plot_frame"):
