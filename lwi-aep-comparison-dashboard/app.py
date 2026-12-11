@@ -142,15 +142,19 @@ def show_disclaimer_dialog():
 
 ---
 
-Compares two AEP (Annual Exceedance Probability) curves — Water Surface Elevation vs. return
+Compares AEP (Annual Exceedance Probability) curves — Water Surface Elevation vs. return
 period — at sampled coastal model points, alongside FEMA's regulatory flood elevations.
 
-**TC** = Tropical Cyclone.
+**TC** = Tropical Cyclone; **Non-TC** = non-tropical events.
 
 - **TC Surge AEP (CPRA)** — surge + discharge + wind + no rainfall (645 CPRA ADCIRC storms rerun
   in HEC-RAS).
 - **TC Compound AEP** — surge + discharge + wind + rainfall runoff (10,000 runs, optimally sampled,
   ran on HEC-RAS).
+- **Non-TC AEP** — synthetic non-tropical events (rainfall, discharge, coastal stage), run on
+  HEC-RAS per subregion; each point uses its own subregion.
+- **Combined AEP** — TC Compound and Non-TC combined as independent sources into one annual
+  exceedance curve.
 
 **FEMA Flood Zones** (layer control, top-right of the map) shows A/V zone extents with a BFE range;
 click a point to see its specific 100-yr BFE as a reference line on the plot.
@@ -169,10 +173,10 @@ if not st.session_state.seen_disclaimer_dialog:
 with st.popover("ℹ️ About this dashboard"):
     st.markdown(
         """
-Compares two AEP (Annual Exceedance Probability) curves — Water Surface Elevation vs. return
+Compares AEP (Annual Exceedance Probability) curves — Water Surface Elevation vs. return
 period — at sampled coastal model points, alongside FEMA's regulatory flood elevations.
 
-**TC** = Tropical Cyclone.
+**TC** = Tropical Cyclone; **Non-TC** = non-tropical events.
 
 - **TC Surge AEP (CPRA)** — the 645 CPRA ADCIRC storms, rerun through HEC-RAS. Coastal boundary/wind
   forcing from ADCIRC; river discharge from USGS gages, randomly sampled during hurricane season.
@@ -182,23 +186,34 @@ period — at sampled coastal model points, alongside FEMA's regulatory flood el
   basis. 645 storms x 500 rainfall realizations x 5 soil moisture conditions = 1,612,500 scenarios,
   optimally sampled down to 10,000 runs.
 
+- **Non-TC AEP** — synthetic non-tropical events (frontal and convective rainfall, river discharge,
+  coastal stage), run on HEC-RAS separately for each of the four subregions (West, Central,
+  Southeast, Northeast). Each point shows the curve of the subregion it lies in.
+
+- **Combined AEP** — TC Compound and Non-TC treated as independent sources: the annual chance of
+  exceeding a water level is 1 − (1 − P<sub>TC</sub>) × (1 − P<sub>Non-TC</sub>). It is never below
+  either curve and mostly follows TC at the longer return periods.
+
 **FEMA Flood Zones** (layer control, top-right) shows A/V zone extents with a BFE range; click a
 point to see its specific 100-yr BFE as a reference line on the plot.
 
 *Draft, work-in-progress — see disclaimer at the bottom of the page.*
-        """
+        """,
+        unsafe_allow_html=True,
     )
 
 # -----------------------------------------------------------------------
 # Always-visible, compact summary under the title — a quick reminder of
-# what the two curves mean without needing to reopen the popover. Shorter
+# what the curves mean without needing to reopen the popover. Shorter
 # than the full popover text; see the popover above for the fuller version.
 # -----------------------------------------------------------------------
 st.markdown(
     """
-**TC** = Tropical Cyclone. Click a point on the map to compare:
+**TC** = Tropical Cyclone; **Non-TC** = non-tropical events. Click a point on the map to compare:
 - **TC Surge AEP (CPRA)** — surge + discharge + wind + no rainfall (645 CPRA ADCIRC storms rerun in HEC-RAS)
 - **TC Compound AEP** — surge + discharge + wind + rainfall runoff (10,000 runs, optimally sampled, ran on HEC-RAS)
+- **Non-TC AEP** — synthetic non-tropical events (rainfall, discharge, coastal stage), run on HEC-RAS per subregion
+- **Combined AEP** — TC Compound and Non-TC combined as independent sources (dashed)
 """
 )
 
@@ -390,11 +405,15 @@ aep_data = json.loads(aep_raw) if isinstance(aep_raw, str) else aep_raw
 COLOR_MAP = {
     "CPRA_Base": dict(color="#1E88E5", dash="solid", width=3),
     "LWI_TC_Base": dict(color="#F57C00", dash="solid", width=3),
+    "LWI_NTC_Base": dict(color="#2E7D32", dash="solid", width=3),
+    "LWI_Combined_Base": dict(color="#6A1B9A", dash="dash", width=3),
 }
 
 LABEL_MAP = {
     "CPRA_Base": "TC Surge AEP (CPRA)",
     "LWI_TC_Base": "TC Compound AEP",
+    "LWI_NTC_Base": "Non-TC AEP",
+    "LWI_Combined_Base": "Combined AEP (TC + Non-TC)",
 }
 
 with col_plot, st.container(key="plot_frame"):
