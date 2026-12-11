@@ -38,13 +38,17 @@ DEFAULT_MAP_CENTER = [29.95, -89.90]
 
 # The map's height matches the plot column (cell header line + chart), so
 # the two panels line up top and bottom for screenshots.
-CHART_HEIGHT = 560          # room for the large text without stretching the curves
+# Chart text sizes (px) — large so they stay legible when a screenshot of
+# the dashboard is shrunk to fit a one-page PDF. Legend a bit smaller so
+# all four scenarios fit in the stacked legend above the plot.
+TICK_PX, LEGEND_PX, AXIS_TITLE_PX, ANNOTATION_PX = 32, 26, 38, 30
+N_LEGEND_LINES = 5          # "Scenario" title + 4 curves
+LEGEND_TOP_PX = int(25 + 1.4 * LEGEND_PX * N_LEGEND_LINES)  # top margin holding the legend
+PLOT_AREA_PX = 415          # height of the plotting area itself (unchanged)
+CHART_HEIGHT = PLOT_AREA_PX + LEGEND_TOP_PX + 10
 CELL_HEADER_PX = 34         # "Cell: ... | FEMA BFE" line + Streamlit's element gap
 MAP_HEIGHT = CHART_HEIGHT + CELL_HEADER_PX
 TEXT_COLOR = "#1A1A1A"     # near-black chart text, legible in screenshots
-# Chart text sizes (px) — large so they stay legible when a screenshot of
-# the dashboard is shrunk to fit a one-page PDF.
-TICK_PX, LEGEND_PX, AXIS_TITLE_PX, ANNOTATION_PX = 32, 32, 38, 30
 DEFAULT_MAP_ZOOM = 10
 
 # -----------------------------------------------------------------------
@@ -413,7 +417,7 @@ LABEL_MAP = {
     "CPRA_Base": "TC Surge AEP (CPRA)",
     "LWI_TC_Base": "TC Compound AEP",
     "LWI_NTC_Base": "Non-TC Compound AEP",
-    "LWI_Combined_Base": "Combined Compound AEP (TC + Non-TC)",
+    "LWI_Combined_Base": "Combined Compound AEP",
 }
 
 with col_plot, st.container(key="plot_frame"):
@@ -495,13 +499,13 @@ with col_plot, st.container(key="plot_frame"):
             range=[y_lower, y_upper] if y_upper is not None else None,
         ),
         height=CHART_HEIGHT,
-        margin=dict(l=10, r=10, t=135, b=10),
+        margin=dict(l=10, r=10, t=LEGEND_TOP_PX, b=10),
         # Stacked legend in the top margin: at this font size a horizontal
         # one would overflow the column. Anchored at its bottom so it grows
         # upward, away from the plot.
         legend=dict(title=dict(text="Scenario", font=dict(size=LEGEND_PX, color=TEXT_COLOR)),
                     font=dict(size=LEGEND_PX, color=TEXT_COLOR),
-                    orientation="v", y=1.04, yanchor="bottom", x=0.0, xanchor="left",
+                    orientation="v", y=1.02, yanchor="bottom", x=0.0, xanchor="left",
                     bgcolor="rgba(0,0,0,0)"),  # transparent: don't mask the plot frame
     )
     # Closed box around the plotting area (all four sides)
