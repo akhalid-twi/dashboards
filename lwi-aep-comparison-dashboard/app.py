@@ -31,7 +31,12 @@ class _Timer:
 # =============================================================================
 st.set_page_config(page_title="Coastwide AEP Comparison Dashboard", layout="wide")
 
-DATA_URL = "https://github.com/akhalid-twi/dashboards/raw/main/lwi-aep-comparison-dashboard/assets/dashboard_data_lw.parquet"
+# Bump DATA_VERSION whenever dashboard_data_lw.parquet changes: load_data is
+# cached by URL, so a new query string forces a fresh download (and skips
+# GitHub's CDN copy of the old file).
+DATA_VERSION = "2026-12-11-ntc-combined"
+DATA_URL = ("https://raw.githubusercontent.com/akhalid-twi/dashboards/main/"
+            f"lwi-aep-comparison-dashboard/assets/dashboard_data_lw.parquet?v={DATA_VERSION}")
 FEMA_URL = "https://github.com/akhalid-twi/dashboards/raw/main/lwi-aep-comparison-dashboard/assets/fema_zones.parquet"  # set to None to skip
 
 DEFAULT_MAP_CENTER = [29.95, -89.90]
