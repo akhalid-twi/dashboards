@@ -4,12 +4,11 @@ import urllib.request
 from io import BytesIO
 
 import folium
-import geopandas as gpd
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
-from folium.plugins import FastMarkerCluster
+from branca.element import Template
 from sklearn.neighbors import BallTree
 from streamlit_folium import st_folium
 
@@ -31,13 +30,17 @@ class _Timer:
 # =============================================================================
 st.set_page_config(page_title="Coastwide AEP Comparison Dashboard", layout="wide")
 
-# Bump DATA_VERSION whenever dashboard_data_lw.parquet changes: load_data is
-# cached by URL, so a new query string forces a fresh download (and skips
-# GitHub's CDN copy of the old file).
-DATA_VERSION = "2026-12-11-ntc-combined"
-DATA_URL = ("https://raw.githubusercontent.com/akhalid-twi/dashboards/main/"
-            f"lwi-aep-comparison-dashboard/assets/dashboard_data_lw.parquet?v={DATA_VERSION}")
-FEMA_URL = "https://github.com/akhalid-twi/dashboards/raw/main/lwi-aep-comparison-dashboard/assets/fema_zones.parquet"  # set to None to skip
+# Bump DATA_VERSION whenever an asset changes: load_data is cached by URL,
+# so a new query string forces a fresh download (and skips GitHub's CDN copy).
+DATA_VERSION = "2026-12-11-slim"
+ASSET_BASE = "https://raw.githubusercontent.com/akhalid-twi/dashboards/main/lwi-aep-comparison-dashboard/assets/"
+DATA_URL = f"{ASSET_BASE}dashboard_data_lw.parquet?v={DATA_VERSION}"
+OVERLAYS_URL = f"{ASSET_BASE}overlays.json?v={DATA_VERSION}"
+# PNG overlays are fetched by the BROWSER only when their layer is switched
+# on (layer control, top-right), so they add nothing to page load or clicks.
+FEMA_PNG_URL = f"{ASSET_BASE}fema_zones.png?v={DATA_VERSION}"
+WET100_PNG_URL = f"{ASSET_BASE}combined_100yr_wet.png?v={DATA_VERSION}"
+N_MESH_CELLS = 1_009_397
 
 DEFAULT_MAP_CENTER = [29.95, -89.90]
 
@@ -79,15 +82,35 @@ if "map_zoom" not in st.session_state:
 # -----------------------------------------------------------------------
 @st.cache_data
 def load_data(url):
+    """Slim table: cell_id, lat, lon, wet_pct, fema_bfe and one float32 column
+    per curve point, named '<scenario>|<return period>' (WSE, ft NAVD88)."""
     with urllib.request.urlopen(url) as response:
-        gdf = gpd.read_parquet(BytesIO(response.read()))
-    gdf = gdf.dropna(subset=["lat", "lon"])
-    gdf = gdf[np.isfinite(gdf["lat"]) & np.isfinite(gdf["lon"])]
-    return gdf
+        df = pd.read_parquet(BytesIO(response.read()))
+    df = df[np.isfinite(df["lat"]) & np.isfinite(df["lon"])].reset_index(drop=True)
+    return df
+
+
+@st.cache_data
+def curve_columns(columns):
+    """{scenario: [(rp, column name), ...]} sorted by return period."""
+    out = {}
+    for c in columns:
+        if "|" in c:
+            key, rp = c.split("|")
+            out.setdefault(key, []).append((float(rp), c))
+    return {k: sorted(v) for k, v in out.items()}
+
+
+@st.cache_data
+def load_overlays(url):
+    with urllib.request.urlopen(url) as response:
+        return json.loads(response.read())
 
 
 with _Timer("load_data (dashboard_data.parquet)"):
     gdf = load_data(DATA_URL)
+    CURVES = curve_columns(tuple(gdf.columns))
+    OVERLAYS = load_overlays(OVERLAYS_URL)
 
 
 @st.cache_resource
@@ -99,33 +122,6 @@ def build_spatial_tree(lats: np.ndarray, lons: np.ndarray):
 with _Timer("build_spatial_tree"):
     tree = build_spatial_tree(gdf["lat"].values, gdf["lon"].values)
 
-
-@st.cache_data
-def load_fema_layer(url):
-    """
-    Loads the lightweight, merged FEMA flood-zone layer (built once,
-    offline, via extract_dashboard_data.py) — dissolved down to just 2
-    shapes (A-type zones, V-type zones) with BFE_min/BFE_max as a summary
-    range per zone type. Vector rendering is cheap at this scale (2
-    polygons, not thousands), so no raster/image-overlay trick is needed
-    here. Makes NO live calls to FEMA's NFHL REST service — this fetches
-    a static file from your own GitHub repo, not hazards.fema.gov.
-    """
-    if url is None:
-        return None
-    try:
-        with urllib.request.urlopen(url) as response:
-            fema_gdf = gpd.read_parquet(BytesIO(response.read()))
-        if fema_gdf.crs != "EPSG:4326":
-            fema_gdf = fema_gdf.to_crs(epsg=4326)
-        return json.loads(fema_gdf.to_json())
-    except Exception as e:
-        st.warning(f"Could not load FEMA zones parquet: {e}")
-        return None
-
-
-with _Timer("load_fema_layer"):
-    fema_geojson = load_fema_layer(FEMA_URL)
 
 # -----------------------------------------------------------------------
 # Header
@@ -160,13 +156,16 @@ period — at sampled coastal model points, alongside FEMA's regulatory flood el
   in HEC-RAS).
 - **TC Compound AEP** — surge + discharge + wind + rainfall runoff (10,000 runs, optimally sampled,
   ran on HEC-RAS).
-- **Non-TC Compound AEP** — synthetic non-tropical events (rainfall, discharge, coastal stage), run on
-  HEC-RAS per subregion; each point uses its own subregion.
-- **Combined Compound AEP** — TC Compound and Non-TC Compound combined as independent sources into one annual
-  exceedance curve.
+- **Non-TC Compound AEP** — surge + discharge + wind + rainfall runoff from synthetic non-tropical
+  events, run on HEC-RAS per subregion; each point uses its own subregion.
+- **Combined Compound AEP** — TC Compound and Non-TC Compound combined as independent sources into one
+  annual exceedance curve.
 
-**FEMA Flood Zones** (layer control, top-right of the map) shows A/V zone extents with a BFE range;
-click a point to see its specific 100-yr BFE as a reference line on the plot.
+**Points** — 25,000 of the model's 1,009,397 cells (2.5 %), randomly sampled across the domain from cells wetted by at least 1 % of the CPRA storms. A click snaps to the nearest point.
+
+**Map layers** (layer control, top-right): FEMA A/V flood zones with their BFE range, and the Combined
+Compound 100-yr wetted area. Both are off by default. Click a point to see its 100-yr FEMA BFE as a
+reference line on the plot.
         """
     )
     if st.button("I understand, continue"):
@@ -195,16 +194,26 @@ period — at sampled coastal model points, alongside FEMA's regulatory flood el
   basis. 645 storms x 500 rainfall realizations x 5 soil moisture conditions = 1,612,500 scenarios,
   optimally sampled down to 10,000 runs.
 
-- **Non-TC Compound AEP** — synthetic non-tropical events (frontal and convective rainfall, river discharge,
-  coastal stage), run on HEC-RAS separately for each of the four subregions (West, Central,
-  Southeast, Northeast). Each point shows the curve of the subregion it lies in.
+- **Non-TC Compound AEP** — synthetic non-tropical events with the same forcings as TC Compound
+  (surge / coastal stage, river discharge, wind and rainfall runoff), run on HEC-RAS separately for
+  each of the four subregions (West, Central, Southeast, Northeast). Each point shows the curve of
+  the subregion it lies in.
 
 - **Combined Compound AEP** — TC Compound and Non-TC Compound treated as independent sources: the annual chance of
   exceeding a water level is 1 − (1 − P<sub>TC</sub>) × (1 − P<sub>Non-TC</sub>). It is never below
   either curve and mostly follows TC at the longer return periods.
 
-**FEMA Flood Zones** (layer control, top-right) shows A/V zone extents with a BFE range; click a
-point to see its specific 100-yr BFE as a reference line on the plot.
+**Points** — 25,000 of the model's 1,009,397 HEC-RAS cells (2.5 %). They are a random
+sample of the cells wetted by at least 1 % of the CPRA storms (dry upland cells are left out), with
+the same share of cells drawn from every square of a 120 x 120 grid over the domain, so areas with
+a finer mesh (channels, levees, urban areas) have more points. Clicking the map
+selects the nearest point.
+
+**Map layers** (layer control, top-right, off by default, loaded only when switched on):
+- **FEMA flood zones** — A (blue) and V (purple) zone extents, with the BFE range in the layer name.
+  The plot header shows the 100-yr BFE at the selected point.
+- **Combined Compound 100-yr wetted area** — full mesh, cells with at least half their area under
+  the Combined Compound 100-yr water level (includes permanent water).
 
 *Draft, work-in-progress — see disclaimer at the bottom of the page.*
         """,
@@ -221,8 +230,10 @@ st.markdown(
 **TC** = Tropical Cyclone; **Non-TC** = non-tropical events. Click a point on the map to compare:
 - **TC Surge AEP (CPRA)** — surge + discharge + wind + no rainfall (645 CPRA ADCIRC storms rerun in HEC-RAS)
 - **TC Compound AEP** — surge + discharge + wind + rainfall runoff (10,000 runs, optimally sampled, ran on HEC-RAS)
-- **Non-TC Compound AEP** — synthetic non-tropical events (rainfall, discharge, coastal stage), run on HEC-RAS per subregion
+- **Non-TC Compound AEP** — surge + discharge + wind + rainfall runoff from synthetic non-tropical events, run on HEC-RAS per subregion
 - **Combined Compound AEP** — TC Compound and Non-TC Compound combined as independent sources (dashed)
+
+**Points** — 25,000 of the model's 1,009,397 cells (2.5 %), randomly sampled across the domain from cells wetted by at least 1 % of the CPRA storms. A click snaps to the nearest point. FEMA zones and the Combined 100-yr wetted area are in the layer control (top-right).
 """
 )
 
@@ -277,52 +288,54 @@ if "aep_interactive_map" in st.session_state and st.session_state["aep_interacti
 # capping the point count and simplifying/dissolving the FEMA polygons at
 # export time. So rebuilding fresh each run is both correct AND fast.
 # -----------------------------------------------------------------------
+class CanvasPoints(folium.map.Layer):
+    """All sampled cells as small circles on ONE canvas (no per-point DOM
+    nodes, no clustering library). Non-interactive, so a click falls through
+    to the map and is snapped to the nearest cell in Python."""
+    _template = Template("""
+{% macro script(this, kwargs) %}
+var {{ this.get_name() }} = (function () {
+    var r = L.canvas({padding: 0.5}), g = L.layerGroup(), d = {{ this.coords }};
+    for (var i = 0; i < d.length; i += 2) {
+        L.circleMarker([d[i], d[i + 1]], {renderer: r, radius: 2, color: '#000', weight: 0.4,
+            fillColor: '#000', fillOpacity: 0.35, interactive: false}).addTo(g);
+    }
+    return g;
+})();
+{% if this.show %}{{ this.get_name() }}.addTo({{ this._parent.get_name() }});{% endif %}
+{% endmacro %}
+""")
+
+    def __init__(self, lats, lons, name):
+        super().__init__(name=name, overlay=True, control=True, show=True)
+        self._name = "CanvasPoints"
+        flat = np.column_stack([np.round(lats, 5), np.round(lons, 5)]).ravel()
+        self.coords = "[" + ",".join(f"{v:.5f}" for v in flat) + "]"
+
+
 with col_map, st.container(key="map_frame"):
     with _Timer("build map"):
-        m = folium.Map(location=DEFAULT_MAP_CENTER, zoom_start=DEFAULT_MAP_ZOOM, tiles="OpenStreetMap")
+        m = folium.Map(location=DEFAULT_MAP_CENTER, zoom_start=DEFAULT_MAP_ZOOM, tiles="OpenStreetMap",
+                       prefer_canvas=True)
 
-        if fema_geojson:
-            def style_fema(feature):
-                zone_type = str(feature["properties"].get("zone_type", ""))
-                color = "#8E24AA" if zone_type == "V" else "#0288D1"
-                return {"fillColor": color, "color": color, "weight": 1, "fillOpacity": 0.4}
+        b = OVERLAYS["bounds"]
+        fema_rng = OVERLAYS.get("fema_bfe_range", {})
+        rng = ", ".join(f"{z}: {lo:.0f}–{hi:.0f} ft" for z, (lo, hi) in sorted(fema_rng.items()))
+        folium.raster_layers.ImageOverlay(
+            image=FEMA_PNG_URL, bounds=b, interactive=False, show=False,
+            name=f"FEMA flood zones (blue A, purple V; BFE {rng})",
+        ).add_to(m)
+        w = OVERLAYS["combined_100yr_wet"]
+        folium.raster_layers.ImageOverlay(
+            image=WET100_PNG_URL, bounds=b, interactive=False, show=False,
+            name=f"Combined Compound 100-yr wetted area (≥{w['wet_frac']:.0%} of cell wet)",
+        ).add_to(m)
 
-            folium.GeoJson(
-                fema_geojson,
-                name="FEMA Flood Zones",
-                style_function=style_fema,
-                tooltip=folium.GeoJsonTooltip(
-                    fields=["zone_type", "BFE_min", "BFE_max"],
-                    aliases=["Zone type:", "BFE min (ft):", "BFE max (ft):"],
-                    localize=True,
-                ),
-                show=False,  # off by default — toggle on via the layer control (top-right)
-            ).add_to(m)
-
-        data_points = [[float(lat), float(lon)] for lat, lon in zip(gdf["lat"], gdf["lon"])]
-        callback_js = """
-        function (row) {
-            var marker = L.circleMarker(new L.LatLng(row[0], row[1]), {
-                radius: 2, fillColor: '#000000', color: '#000000', weight: 0.4, fillOpacity: 0.3
-            });
-            return marker;
-        };
-        """
-        # disableClusteringAtZoom=1 keeps FastMarkerCluster's fast JS-side
-        # marker creation (still much lighter than 25k individual Python
-        # folium.Marker objects) but tells the underlying clustering library
-        # to never actually group points into numbered bubbles — every
-        # point renders individually at any zoom level instead of hiding
-        # behind a cluster count.
-        FastMarkerCluster(
-            data=data_points,
-            callback=callback_js,
-            name="Sampled RAS cells",
-            options={
-                'disableClusteringAtZoom': 1,
-                'spiderfyOnMaxZoom': False,
-                'zoomToBoundsOnClick': False,
-            },
+        n_pts = len(gdf)
+        CanvasPoints(
+            gdf["lat"].to_numpy(), gdf["lon"].to_numpy(),
+            name=f"Sampled model cells ({n_pts:,} of {N_MESH_CELLS:,}, "
+                 f"{100 * n_pts / N_MESH_CELLS:.1f} %)",
         ).add_to(m)
         folium.LayerControl().add_to(m)
 
@@ -408,8 +421,7 @@ if map_data and map_data.get("last_clicked"):
 # AEP comparison plot (right column)
 # -----------------------------------------------------------------------
 selected_row = gdf.iloc[st.session_state.selected_idx]
-aep_raw = selected_row["aep"]
-aep_data = json.loads(aep_raw) if isinstance(aep_raw, str) else aep_raw
+aep_data = {key: {rp: selected_row[c] for rp, c in cols} for key, cols in CURVES.items()}
 
 COLOR_MAP = {
     "CPRA_Base": dict(color="#1E88E5", dash="solid", width=3),
