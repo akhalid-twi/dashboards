@@ -169,11 +169,13 @@ reference line on the plot.
         """
     )
     if st.button("I understand, continue"):
-        st.session_state.seen_disclaimer_dialog = True
         st.rerun()
 
 
+# Mark it seen as soon as it is shown, so closing it with X (or clicking
+# outside it) does not reopen it on every map click / rerun.
 if not st.session_state.seen_disclaimer_dialog:
+    st.session_state.seen_disclaimer_dialog = True
     show_disclaimer_dialog()
 
 # Popover stays available afterward for re-reading the dashboard info
