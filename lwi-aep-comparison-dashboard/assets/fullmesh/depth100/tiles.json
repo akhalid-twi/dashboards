@@ -1,0 +1,28 @@
+{
+ "min_zoom": 7,
+ "max_native_zoom": 12,
+ "bounds": null,
+ "legend": {
+  "lo": 0.0,
+  "hi": 20.0,
+  "units": "ft",
+  "colors": [
+   "#eef8b3",
+   "#aedfb6",
+   "#50bbc2",
+   "#1e88bc",
+   "#24459c",
+   "#081d58"
+  ],
+  "stops": [
+   0.0,
+   4.0,
+   8.0,
+   12.0,
+   16.0,
+   20.0
+  ],
+  "alpha": 0.7843137254901961
+ },
+ "source": "V:\\projects\\p00832_ocd_2023_latz_hr\\03_deliverables\\Statistical_Products\\AEP rasters\\Compound Combined TC and NTC\\No Bias Correction\\Compound-TC-NTC_100yr\\floodepth.tif"
+}

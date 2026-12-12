@@ -1,4 +1,5 @@
 import json
+import os
 import time
 import urllib.request
 from io import BytesIO
@@ -8,8 +9,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
-from branca.element import Template
-from sklearn.neighbors import BallTree
+from scipy.spatial import cKDTree
 from streamlit_folium import st_folium
 
 
@@ -30,17 +30,26 @@ class _Timer:
 # =============================================================================
 st.set_page_config(page_title="Coastwide AEP Comparison Dashboard", layout="wide")
 
-# Bump DATA_VERSION whenever an asset changes: load_data is cached by URL,
+# Bump DATA_VERSION whenever an asset changes: everything is cached by URL,
 # so a new query string forces a fresh download (and skips GitHub's CDN copy).
-DATA_VERSION = "2026-12-11-slim"
-ASSET_BASE = "https://raw.githubusercontent.com/akhalid-twi/dashboards/main/lwi-aep-comparison-dashboard/assets/"
-DATA_URL = f"{ASSET_BASE}dashboard_data_lw.parquet?v={DATA_VERSION}"
+# LWI_ASSET_BASE (env var) points the app at a local copy of assets/ for testing.
+DATA_VERSION = "2026-12-12-fullmesh"
+ASSET_BASE = os.environ.get(
+    "LWI_ASSET_BASE",
+    "https://raw.githubusercontent.com/akhalid-twi/dashboards/main/lwi-aep-comparison-dashboard/assets/")
+FULL_BASE = f"{ASSET_BASE}fullmesh/"
+INDEX_URL = f"{FULL_BASE}index.parquet?v={DATA_VERSION}"
+FULLMESH_JSON_URL = f"{FULL_BASE}fullmesh.json?v={DATA_VERSION}"
 OVERLAYS_URL = f"{ASSET_BASE}overlays.json?v={DATA_VERSION}"
-# PNG overlays are fetched by the BROWSER only when their layer is switched
-# on (layer control, top-right), so they add nothing to page load or clicks.
+# PNG overlays are fetched by the BROWSER (and cached there), never by Python.
+WSE100_PNG_URL = f"{FULL_BASE}combined_100yr_wse.png?v={DATA_VERSION}"
+# 100-yr flood depth as web-map tiles, from the deliverable AEP raster
+# (Compound Combined TC and NTC, No Bias Correction, 50-ft cells)
+DEPTH_TILES_URL = f"{FULL_BASE}depth100/{{z}}/{{x}}/{{y}}.png?v={DATA_VERSION}"
+DEPTH_JSON_URL = f"{FULL_BASE}depth100/tiles.json?v={DATA_VERSION}"
 FEMA_PNG_URL = f"{ASSET_BASE}fema_zones.png?v={DATA_VERSION}"
 WET100_PNG_URL = f"{ASSET_BASE}combined_100yr_wet.png?v={DATA_VERSION}"
-N_MESH_CELLS = 1_009_397
+MAX_SNAP_M = 1500           # clicks farther than this from any cell are ignored
 
 DEFAULT_MAP_CENTER = [29.95, -89.90]
 
@@ -56,71 +65,80 @@ PLOT_AREA_PX = 415          # height of the plotting area itself (unchanged)
 CHART_HEIGHT = PLOT_AREA_PX + LEGEND_TOP_PX + 10
 CELL_HEADER_PX = 34         # "Cell: ... | FEMA BFE" line + Streamlit's element gap
 MAP_HEIGHT = CHART_HEIGHT + CELL_HEADER_PX
+COLOUR_BAR_PX = 46        # colour bar line above the map (part of MAP_HEIGHT)
 TEXT_COLOR = "#1A1A1A"     # near-black chart text, legible in screenshots
 DEFAULT_MAP_ZOOM = 10
 
 # -----------------------------------------------------------------------
 # Session state
 # -----------------------------------------------------------------------
-if "selected_idx" not in st.session_state:
-    st.session_state.selected_idx = 0
 if "map_center" not in st.session_state:
     st.session_state.map_center = DEFAULT_MAP_CENTER
 if "map_zoom" not in st.session_state:
     st.session_state.map_zoom = DEFAULT_MAP_ZOOM
 
 # -----------------------------------------------------------------------
-# Load data (cached — this part is genuinely safe to cache, since it's
-# read-only data with no mutation risk)
-#
-# Fetches raw bytes via urllib and hands geopandas a BytesIO buffer,
-# rather than passing a URL string straight into gpd.read_parquet(). The
-# latter routes through pyarrow's filesystem/URI resolution, which kept
-# throwing ArrowInvalid regardless of the URL — fetching bytes first
-# sidesteps that resolution entirely, since geopandas just reads from an
-# in-memory buffer at that point, not a path it has to interpret.
+# Data (all cached by URL)
+#   index.parquet : every model cell with a curve -> cell_id, lat, lon, block
+#   blocks/bNNN   : the curves of 8,192 neighbouring cells, int16 hundredths
+#                   of a foot; only the block of the clicked cell is fetched.
 # -----------------------------------------------------------------------
-@st.cache_data
-def load_data(url):
-    """Slim table: cell_id, lat, lon, wet_pct, fema_bfe and one float32 column
-    per curve point, named '<scenario>|<return period>' (WSE, ft NAVD88)."""
-    with urllib.request.urlopen(url) as response:
-        df = pd.read_parquet(BytesIO(response.read()))
-    df = df[np.isfinite(df["lat"]) & np.isfinite(df["lon"])].reset_index(drop=True)
-    return df
+def _fetch(url):
+    if url.startswith(("http://", "https://")):
+        with urllib.request.urlopen(url) as response:
+            return response.read()
+    with open(url.split("?")[0], "rb") as f:
+        return f.read()
 
 
 @st.cache_data
-def curve_columns(columns):
-    """{scenario: [(rp, column name), ...]} sorted by return period."""
-    out = {}
-    for c in columns:
-        if "|" in c:
-            key, rp = c.split("|")
-            out.setdefault(key, []).append((float(rp), c))
-    return {k: sorted(v) for k, v in out.items()}
-
-
-@st.cache_data
-def load_overlays(url):
-    with urllib.request.urlopen(url) as response:
-        return json.loads(response.read())
-
-
-with _Timer("load_data (dashboard_data.parquet)"):
-    gdf = load_data(DATA_URL)
-    CURVES = curve_columns(tuple(gdf.columns))
-    OVERLAYS = load_overlays(OVERLAYS_URL)
+def load_json(url):
+    return json.loads(_fetch(url))
 
 
 @st.cache_resource
-def build_spatial_tree(lats: np.ndarray, lons: np.ndarray):
-    coords_rad = np.radians(np.column_stack([lats, lons]))
-    return BallTree(coords_rad, metric="haversine")
+def load_index(url):
+    """Cell table + a KD-tree on unit-sphere xyz (chord ~ distance)."""
+    idx = pd.read_parquet(BytesIO(_fetch(url)))
+    la, lo = np.radians(idx["lat"].to_numpy(float)), np.radians(idx["lon"].to_numpy(float))
+    xyz = np.column_stack([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)])
+    return idx, cKDTree(xyz)
 
 
-with _Timer("build_spatial_tree"):
-    tree = build_spatial_tree(gdf["lat"].values, gdf["lon"].values)
+@st.cache_data(max_entries=64)
+def load_block(block):
+    """Curves of one block as WSE in ft. Stored as steps: per scenario, in
+    return-period order, each value minus the last non-missing one before it
+    (hundredths of a foot), so the running sum over non-missing entries
+    gives the curve back."""
+    df = pd.read_parquet(BytesIO(_fetch(f"{FULL_BASE}blocks/b{block:03d}.parquet?v={DATA_VERSION}")))
+    df = df.set_index("cell_id")
+    cc = [c for c in df.columns if "|" in c]
+    for key in sorted({c.split("|")[0] for c in cc}):
+        cols = sorted([c for c in cc if c.startswith(key + "|")], key=lambda c: float(c.split("|")[1]))
+        step = df[cols].to_numpy("float64", na_value=np.nan)
+        ok = np.isfinite(step)
+        run = np.cumsum(np.where(ok, step, 0.0), axis=1)
+        df[cols] = np.where(ok, run / 100.0, np.nan)
+    return df
+
+
+def nearest_cell(lat, lon):
+    la, lo = np.radians(lat), np.radians(lon)
+    d, i = TREE.query([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)])
+    return int(i), float(d) * 6371000.0
+
+
+with _Timer("load index"):
+    INDEX, TREE = load_index(INDEX_URL)
+    FULL = load_json(FULLMESH_JSON_URL)
+    OVERLAYS = load_json(OVERLAYS_URL)
+    DEPTH = load_json(DEPTH_JSON_URL)
+N_MESH_CELLS = FULL["n_cells_mesh"]
+N_CELLS = len(INDEX)
+
+if "selected_idx" not in st.session_state:
+    st.session_state.selected_idx = nearest_cell(*DEFAULT_MAP_CENTER)[0]
 
 
 # -----------------------------------------------------------------------
@@ -148,7 +166,7 @@ def show_disclaimer_dialog():
 ---
 
 Compares AEP (Annual Exceedance Probability) curves — Water Surface Elevation vs. return
-period — at sampled coastal model points, alongside FEMA's regulatory flood elevations.
+period — at any HEC-RAS model cell, alongside FEMA's regulatory flood elevations.
 
 **TC** = Tropical Cyclone; **Non-TC** = non-tropical events.
 
@@ -161,11 +179,13 @@ period — at sampled coastal model points, alongside FEMA's regulatory flood el
 - **Combined Compound AEP** — TC Compound and Non-TC Compound combined as independent sources into one
   annual exceedance curve.
 
-**Points** — 25,000 of the model's 1,009,397 cells (2.5 %), randomly sampled across the domain from cells wetted by at least 1 % of the CPRA storms. A click snaps to the nearest point.
+**Map** — the colours are the Combined Compound 100-yr flood depth (AEP raster deliverable, no bias
+correction). Click anywhere: the click selects the nearest of the model's HEC-RAS cells (all of
+them, not a sample) and plots its curves, with its 100-yr FEMA BFE as a reference line where one
+exists.
 
-**Map layers** (layer control, top-right): FEMA A/V flood zones with their BFE range, and the Combined
-Compound 100-yr wetted area. Both are off by default. Click a point to see its 100-yr FEMA BFE as a
-reference line on the plot.
+**Map layers** (layer control, top-right): FEMA A/V flood zones and the Combined Compound 100-yr
+wetted area, both off by default.
         """
     )
     if st.button("I understand, continue"):
@@ -184,7 +204,7 @@ with st.popover("ℹ️ About this dashboard"):
     st.markdown(
         """
 Compares AEP (Annual Exceedance Probability) curves — Water Surface Elevation vs. return
-period — at sampled coastal model points, alongside FEMA's regulatory flood elevations.
+period — at any HEC-RAS model cell, alongside FEMA's regulatory flood elevations.
 
 **TC** = Tropical Cyclone; **Non-TC** = non-tropical events.
 
@@ -205,17 +225,20 @@ period — at sampled coastal model points, alongside FEMA's regulatory flood el
   exceeding a water level is 1 − (1 − P<sub>TC</sub>) × (1 − P<sub>Non-TC</sub>). It is never below
   either curve and mostly follows TC at the longer return periods.
 
-**Points** — 25,000 of the model's 1,009,397 HEC-RAS cells (2.5 %). They are a random
-sample of the cells wetted by at least 1 % of the CPRA storms (dry upland cells are left out), with
-the same share of cells drawn from every square of a 120 x 120 grid over the domain, so areas with
-a finer mesh (channels, levees, urban areas) have more points. Clicking the map
-selects the nearest point.
+**Cells** — every cell of the HEC-RAS mesh that has at least one curve can be selected: click
+anywhere on the map, wet or dry, and the nearest cell centre is picked. The background is the
+Combined Compound 100-yr **flood depth** (ft) from the AEP raster deliverable (Compound Combined TC
+and NTC, no bias correction, 50-ft cells), shown at up to ~38 m detail; uncoloured areas are dry at
+the 100-yr level. Depth includes permanent water (Gulf, lakes, channels). A curve is missing where
+that scenario never wets the cell. Only the curves of the cells near the click are downloaded.
 
 **Map layers** (layer control, top-right, off by default, loaded only when switched on):
 - **FEMA flood zones** — A (blue) and V (purple) zone extents, with the BFE range in the layer name.
   The plot header shows the 100-yr BFE at the selected point.
 - **Combined Compound 100-yr wetted area** — full mesh, cells with at least half their area under
   the Combined Compound 100-yr water level (includes permanent water).
+- **Combined Compound 100-yr WSE by model cell** — one colour per HEC-RAS cell (the value the plot
+  uses at 100-yr), for comparison with the depth raster.
 
 *Draft, work-in-progress — see disclaimer at the bottom of the page.*
         """,
@@ -229,13 +252,13 @@ selects the nearest point.
 # -----------------------------------------------------------------------
 st.markdown(
     """
-**TC** = Tropical Cyclone; **Non-TC** = non-tropical events. Click a point on the map to compare:
+**TC** = Tropical Cyclone; **Non-TC** = non-tropical events. Click anywhere on the coloured map to compare:
 - **TC Surge AEP (CPRA)** — surge + discharge + wind + no rainfall (645 CPRA ADCIRC storms rerun in HEC-RAS)
 - **TC Compound AEP** — surge + discharge + wind + rainfall runoff (10,000 runs, optimally sampled, ran on HEC-RAS)
 - **Non-TC Compound AEP** — surge + discharge + wind + rainfall runoff from synthetic non-tropical events, run on HEC-RAS per subregion
 - **Combined Compound AEP** — TC Compound and Non-TC Compound combined as independent sources (dashed)
 
-**Points** — 25,000 of the model's 1,009,397 cells (2.5 %), randomly sampled across the domain from cells wetted by at least 1 % of the CPRA storms. A click snaps to the nearest point. FEMA zones and the Combined 100-yr wetted area are in the layer control (top-right).
+**Map** — colours = Combined Compound 100-yr flood depth (AEP raster); a click selects the nearest model cell (any of them, not a sample). FEMA zones and the Combined 100-yr wetted area are in the layer control (top-right).
 """
 )
 
@@ -259,18 +282,20 @@ st.html("""
 # Handle a click from the PREVIOUS run before building the map, so the
 # selected marker reflects the latest click on this render.
 # -----------------------------------------------------------------------
+def select_click(click):
+    """Select the model cell nearest to a map click. The map keeps the zoom
+    the user chose (only zooms in to 13 if they were further out)."""
+    i, dist_m = nearest_cell(click["lat"], click["lng"])
+    if dist_m < MAX_SNAP_M and st.session_state.selected_idx != i:
+        st.session_state.selected_idx = i
+        st.session_state.map_center = [float(INDEX.lat.iat[i]), float(INDEX.lon.iat[i])]
+        st.session_state.map_zoom = max(st.session_state.map_zoom, 13)
+
+
 if "aep_interactive_map" in st.session_state and st.session_state["aep_interactive_map"]:
     last_click = st.session_state["aep_interactive_map"].get("last_clicked")
     if last_click:
-        lat_click, lon_click = last_click["lat"], last_click["lng"]
-        dist, idx = tree.query([[np.radians(lat_click), np.radians(lon_click)]], k=1)
-        nearest_idx = idx[0][0]
-        distance_m = dist[0][0] * 6371000
-        if distance_m < 2500 and st.session_state.selected_idx != nearest_idx:
-            st.session_state.selected_idx = nearest_idx
-            clicked_row = gdf.iloc[nearest_idx]
-            st.session_state.map_center = [float(clicked_row["lat"]), float(clicked_row["lon"])]
-            st.session_state.map_zoom = 14
+        select_click(last_click)
 
 # -----------------------------------------------------------------------
 # Map (left column)
@@ -290,36 +315,41 @@ if "aep_interactive_map" in st.session_state and st.session_state["aep_interacti
 # capping the point count and simplifying/dissolving the FEMA polygons at
 # export time. So rebuilding fresh each run is both correct AND fast.
 # -----------------------------------------------------------------------
-class CanvasPoints(folium.map.Layer):
-    """All sampled cells as small circles on ONE canvas (no per-point DOM
-    nodes, no clustering library). Non-interactive, so a click falls through
-    to the map and is snapped to the nearest cell in Python."""
-    _template = Template("""
-{% macro script(this, kwargs) %}
-var {{ this.get_name() }} = (function () {
-    var r = L.canvas({padding: 0.5}), g = L.layerGroup(), d = {{ this.coords }};
-    for (var i = 0; i < d.length; i += 2) {
-        L.circleMarker([d[i], d[i + 1]], {renderer: r, radius: 2, color: '#000', weight: 0.4,
-            fillColor: '#000', fillOpacity: 0.35, interactive: false}).addTo(g);
-    }
-    return g;
-})();
-{% if this.show %}{{ this.get_name() }}.addTo({{ this._parent.get_name() }});{% endif %}
-{% endmacro %}
-""")
-
-    def __init__(self, lats, lons, name):
-        super().__init__(name=name, overlay=True, control=True, show=True)
-        self._name = "CanvasPoints"
-        flat = np.column_stack([np.round(lats, 5), np.round(lons, 5)]).ravel()
-        self.coords = "[" + ",".join(f"{v:.5f}" for v in flat) + "]"
+def colour_bar_html(leg):
+    """Colour bar for the depth background, drawn ABOVE the map (not on it)."""
+    lo, hi = leg["lo"], leg["hi"]
+    stops = ", ".join(f"{c} {100 * (v - lo) / (hi - lo):.1f}%" for c, v in zip(leg["colors"], leg["stops"]))
+    ticks = "".join(
+        f'<span style="position:absolute;left:{100 * (v - lo) / (hi - lo):.1f}%;transform:translateX(-50%)">{v:g}</span>'
+        for v in leg["stops"])
+    sw = lambda c, a: f'<span style="display:inline-block;width:14px;height:12px;background:{c};opacity:{a};border:1px solid #888;vertical-align:middle"></span>'
+    return f"""
+<div style="font-family:'Source Sans Pro',sans-serif;font-size:14px;color:#1A1A1A;display:flex;align-items:center;gap:14px;height:{COLOUR_BAR_PX - 8}px">
+  <div style="white-space:nowrap"><b>Combined Compound 100-yr flood depth</b> (ft)</div>
+  <div style="flex:1;min-width:180px;position:relative;padding-bottom:16px">
+    <div style="height:12px;border:1px solid #888;background:linear-gradient(to right, {stops})"></div>
+    <div style="position:absolute;left:0;right:0;top:14px;font-size:12px">{ticks}</div>
+  </div>
+  <div style="white-space:nowrap;font-size:13px">≥ {hi:g} ft darkest; uncoloured = dry</div>
+</div>"""
 
 
 with col_map, st.container(key="map_frame"):
+    st.html(colour_bar_html(DEPTH["legend"]))
     with _Timer("build map"):
         m = folium.Map(location=DEFAULT_MAP_CENTER, zoom_start=DEFAULT_MAP_ZOOM, tiles="OpenStreetMap",
-                       prefer_canvas=True)
+                       )
 
+        folium.TileLayer(
+            tiles=DEPTH_TILES_URL, attr="LWI AEP rasters (The Water Institute)",
+            name="Combined Compound 100-yr flood depth (AEP raster)", overlay=True, control=True, show=True,
+            min_zoom=0, max_zoom=19, max_native_zoom=DEPTH["max_native_zoom"],
+            min_native_zoom=DEPTH["min_zoom"], bounds=FULL["bounds"],
+        ).add_to(m)
+        folium.raster_layers.ImageOverlay(
+            image=WSE100_PNG_URL, bounds=FULL["bounds"], interactive=False, show=False,
+            name="Combined Compound 100-yr WSE by model cell (grey = less than half wet)",
+        ).add_to(m)
         b = OVERLAYS["bounds"]
         fema_rng = OVERLAYS.get("fema_bfe_range", {})
         rng = ", ".join(f"{z}: {lo:.0f}–{hi:.0f} ft" for z, (lo, hi) in sorted(fema_rng.items()))
@@ -331,13 +361,6 @@ with col_map, st.container(key="map_frame"):
         folium.raster_layers.ImageOverlay(
             image=WET100_PNG_URL, bounds=b, interactive=False, show=False,
             name=f"Combined Compound 100-yr wetted area (≥{w['wet_frac']:.0%} of cell wet)",
-        ).add_to(m)
-
-        n_pts = len(gdf)
-        CanvasPoints(
-            gdf["lat"].to_numpy(), gdf["lon"].to_numpy(),
-            name=f"Sampled model cells ({n_pts:,} of {N_MESH_CELLS:,}, "
-                 f"{100 * n_pts / N_MESH_CELLS:.1f} %)",
         ).add_to(m)
         folium.LayerControl().add_to(m)
 
@@ -386,12 +409,13 @@ with col_map, st.container(key="map_frame"):
         m.get_root().script.add_child(folium.Element(rightclick_js))
 
         fg_selected = folium.FeatureGroup(name="Selected Cell Marker")
-        selected_row = gdf.iloc[st.session_state.selected_idx]
-        folium.Marker(
-            location=[float(selected_row["lat"]), float(selected_row["lon"])],
-            popup=f"Cell: {selected_row.get('cell_id', st.session_state.selected_idx)}",
-            icon=folium.Icon(color="red", icon="info-sign"),
-        ).add_to(fg_selected)
+        sel = INDEX.iloc[st.session_state.selected_idx]
+        for radius, weight, fill in [(9, 3, 0.0), (3, 1, 1.0)]:     # ring + dot
+            folium.CircleMarker(
+                location=[float(sel["lat"]), float(sel["lon"])], radius=radius,
+                color="#D50000", weight=weight, fill=fill > 0, fill_color="#D50000", fill_opacity=fill,
+                tooltip=f"Cell {int(sel['cell_id'])}",
+            ).add_to(fg_selected)
 
     with _Timer("st_folium render (browser round-trip)"):
         map_data = st_folium(
@@ -400,7 +424,7 @@ with col_map, st.container(key="map_frame"):
             zoom=st.session_state.map_zoom,
             feature_group_to_add=fg_selected,
             width='stretch',
-            height=MAP_HEIGHT,
+            height=MAP_HEIGHT - COLOUR_BAR_PX,
             returned_objects=["last_clicked"],
             key="aep_interactive_map",
         )
@@ -409,21 +433,23 @@ with col_map, st.container(key="map_frame"):
 # Handle a click from THIS run
 # -----------------------------------------------------------------------
 if map_data and map_data.get("last_clicked"):
-    lat_click, lon_click = map_data["last_clicked"]["lat"], map_data["last_clicked"]["lng"]
-    dist, idx = tree.query([[np.radians(lat_click), np.radians(lon_click)]], k=1)
-    nearest_idx = idx[0][0]
-    distance_m = dist[0][0] * 6371000
-    if distance_m < 2500 and st.session_state.selected_idx != nearest_idx:
-        st.session_state.selected_idx = nearest_idx
-        clicked_row = gdf.iloc[nearest_idx]
-        st.session_state.map_center = [float(clicked_row["lat"]), float(clicked_row["lon"])]
-        st.session_state.map_zoom = 14
+    select_click(map_data["last_clicked"])
 
 # -----------------------------------------------------------------------
 # AEP comparison plot (right column)
 # -----------------------------------------------------------------------
-selected_row = gdf.iloc[st.session_state.selected_idx]
-aep_data = {key: {rp: selected_row[c] for rp, c in cols} for key, cols in CURVES.items()}
+sel = INDEX.iloc[st.session_state.selected_idx]
+with _Timer("load block"):
+    blk = load_block(int(sel["block"]))
+selected_row = blk.loc[int(sel["cell_id"])].copy()
+selected_row["cell_id"] = int(sel["cell_id"])
+CURVES = {}
+for c in blk.columns:
+    if "|" in c:
+        key, rp = c.split("|")
+        CURVES.setdefault(key, []).append((float(rp), c))
+aep_data = {key: {rp: (None if pd.isna(selected_row[c]) else float(selected_row[c])) for rp, c in sorted(CURVES[key])}
+            for key in ["CPRA_Base", "LWI_TC_Base", "LWI_NTC_Base", "LWI_Combined_Base"] if key in CURVES}
 
 COLOR_MAP = {
     "CPRA_Base": dict(color="#1E88E5", dash="solid", width=3),
@@ -448,7 +474,7 @@ with col_plot, st.container(key="plot_frame"):
         fema_bfe = None
     bfe_str = f"{fema_bfe:.2f} ft" if fema_bfe is not None else "N/A"
 
-    cell_id_val = selected_row.get("cell_id", st.session_state.selected_idx)
+    cell_id_val = int(sel["cell_id"])
     st.markdown(f"**Cell:** {cell_id_val} | **FEMA BFE (100yr):** {bfe_str}")
 
     fig = go.Figure()
