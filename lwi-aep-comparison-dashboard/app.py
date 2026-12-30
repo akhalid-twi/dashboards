@@ -33,7 +33,7 @@ st.set_page_config(page_title="Coastwide AEP Comparison Dashboard", layout="wide
 # Bump DATA_VERSION whenever an asset changes: everything is cached by URL,
 # so a new query string forces a fresh download (and skips GitHub's CDN copy).
 # LWI_ASSET_BASE (env var) points the app at a local copy of assets/ for testing.
-DATA_VERSION = "2026-12-12-fullmesh"
+DATA_VERSION = "2026-12-30-draft-rasters"
 ASSET_BASE = os.environ.get(
     "LWI_ASSET_BASE",
     "https://raw.githubusercontent.com/akhalid-twi/dashboards/main/lwi-aep-comparison-dashboard/assets/")
@@ -43,8 +43,8 @@ FULLMESH_JSON_URL = f"{FULL_BASE}fullmesh.json?v={DATA_VERSION}"
 OVERLAYS_URL = f"{ASSET_BASE}overlays.json?v={DATA_VERSION}"
 # PNG overlays are fetched by the BROWSER (and cached there), never by Python.
 WSE100_PNG_URL = f"{FULL_BASE}combined_100yr_wse.png?v={DATA_VERSION}"
-# 100-yr flood depth as web-map tiles, from the deliverable AEP raster
-# (Compound Combined TC and NTC, No Bias Correction, 50-ft cells)
+# 100-yr flood depth as web-map tiles, from the DRAFT AEP raster deliverable
+# (Compound Combined TC and NTC, FINAL, AllCorr, no levee mask, 50-ft cells)
 DEPTH_TILES_URL = f"{FULL_BASE}depth100/{{z}}/{{x}}/{{y}}.png?v={DATA_VERSION}"
 DEPTH_JSON_URL = f"{FULL_BASE}depth100/tiles.json?v={DATA_VERSION}"
 FEMA_PNG_URL = f"{ASSET_BASE}fema_zones.png?v={DATA_VERSION}"
@@ -59,7 +59,7 @@ DEFAULT_MAP_CENTER = [29.95, -89.90]
 # the dashboard is shrunk to fit a one-page PDF. Legend a bit smaller so
 # all four scenarios fit in the stacked legend above the plot.
 TICK_PX, LEGEND_PX, AXIS_TITLE_PX, ANNOTATION_PX = 32, 26, 38, 30
-N_LEGEND_LINES = 5          # "Scenario" title + 4 curves
+N_LEGEND_LINES = 6          # "Scenario" title + 5 curves
 LEGEND_TOP_PX = int(25 + 1.4 * LEGEND_PX * N_LEGEND_LINES)  # top margin holding the legend
 PLOT_AREA_PX = 415          # height of the plotting area itself (unchanged)
 CHART_HEIGHT = PLOT_AREA_PX + LEGEND_TOP_PX + 10
@@ -166,26 +166,22 @@ def show_disclaimer_dialog():
 ---
 
 Compares AEP (Annual Exceedance Probability) curves — Water Surface Elevation vs. return
-period — at any HEC-RAS model cell, alongside FEMA's regulatory flood elevations.
+period (2 to 2,000 yr) — at any HEC-RAS model cell, alongside FEMA's regulatory flood elevations.
+All curves come from the **DRAFT AEP raster deliverables** (FINAL, all corrections applied, no levee
+mask): WSE = model terrain + flood depth at the cell centre.
 
 **TC** = Tropical Cyclone; **Non-TC** = non-tropical events.
 
-- **TC Surge AEP (CPRA)** — surge + discharge + wind + no rainfall (645 CPRA ADCIRC storms rerun
-  in HEC-RAS).
-- **TC Compound AEP** — surge + discharge + wind + rainfall runoff (10,000 runs, optimally sampled,
-  ran on HEC-RAS).
-- **Non-TC Compound AEP** — surge + discharge + wind + rainfall runoff from synthetic non-tropical
-  events, run on HEC-RAS per subregion; each point uses its own subregion.
-- **Combined Compound AEP** — TC Compound and Non-TC Compound combined as independent sources into one
-  annual exceedance curve.
+- **Surge Only** — TC surge + discharge + wind, no rainfall (645 CPRA storms, stage-fixed boundary).
+- **Compound TC** — TC surge + discharge + wind + rainfall runoff (stage-fixed boundary).
+- **Compound Non-TC** — non-tropical surge + discharge + wind + rainfall runoff.
+- **Pluvial-Fluvial** — rainfall runoff and river flooding.
+- **Combined Compound (TC + Non-TC)** — Compound TC and Compound Non-TC combined into one annual
+  exceedance curve.
 
-**Map** — the colours are the Combined Compound 100-yr flood depth (AEP raster deliverable, no bias
-correction). Click anywhere: the click selects the nearest of the model's HEC-RAS cells (all of
-them, not a sample) and plots its curves, with its 100-yr FEMA BFE as a reference line where one
-exists.
-
-**Map layers** (layer control, top-right): FEMA A/V flood zones and the Combined Compound 100-yr
-wetted area, both off by default.
+**Map** — the colours are the Combined Compound 100-yr flood depth (same DRAFT deliverable). Click
+anywhere: the click selects the nearest of the model's HEC-RAS cells and plots its curves, with
+its 100-yr FEMA BFE as a reference line where one exists. FEMA A/V zones are in the layer control.
         """
     )
     if st.button("I understand, continue"):
@@ -204,41 +200,34 @@ with st.popover("ℹ️ About this dashboard"):
     st.markdown(
         """
 Compares AEP (Annual Exceedance Probability) curves — Water Surface Elevation vs. return
-period — at any HEC-RAS model cell, alongside FEMA's regulatory flood elevations.
+period (2 to 2,000 yr) — at any HEC-RAS model cell, alongside FEMA's regulatory flood elevations.
+
+**Source** — the **DRAFT** AEP raster deliverables (`03_deliverables/Statistical_Products/AEP rasters/
+<scenario>/FINAL`, `*_AllCorr_noleveeMask_<RP>yr/flood_depth.tif`, 50-ft cells). At each model
+cell centre, WSE (ft NAVD88) = model terrain (50 ft) + flood depth. A return period is left out
+where the cell centre is dry in that raster.
 
 **TC** = Tropical Cyclone; **Non-TC** = non-tropical events.
 
-- **TC Surge AEP (CPRA)** — the 645 CPRA ADCIRC storms, rerun through HEC-RAS. Coastal boundary/wind
-  forcing from ADCIRC; river discharge from USGS gages, randomly sampled during hurricane season.
-  Surge only — no varying rainfall or soil moisture.
+- **Surge Only** — the 645 CPRA storms run through HEC-RAS with surge, river discharge and wind,
+  no rainfall; stage-fixed coastal boundary.
+- **Compound TC** — the same storms plus rainfall-driven runoff (rainfall realizations and soil
+  moisture conditions, optimally sampled); stage-fixed coastal boundary.
+- **Compound Non-TC** — synthetic non-tropical events with surge / coastal stage, river discharge,
+  wind and rainfall runoff, run per subregion.
+- **Pluvial-Fluvial** — rainfall runoff and river flooding.
+- **Combined Compound (TC + Non-TC)** — Compound TC and Compound Non-TC combined as independent
+  sources into one annual exceedance curve.
 
-- **TC Compound AEP** — also HEC-RAS, but adds rainfall-driven runoff on top of that same 645-storm
-  basis. 645 storms x 500 rainfall realizations x 5 soil moisture conditions = 1,612,500 scenarios,
-  optimally sampled down to 10,000 runs.
+**Cells** — every cell of the HEC-RAS mesh can be selected: click anywhere on the map, wet or dry,
+and the nearest cell centre is picked. The background is the Combined Compound 100-yr **flood
+depth** (ft) from the same deliverable, shown at up to ~38 m detail; uncoloured areas are dry. Depth
+includes permanent water (Gulf, lakes, channels). Only the curves of the cells near the click are
+downloaded.
 
-- **Non-TC Compound AEP** — synthetic non-tropical events with the same forcings as TC Compound
-  (surge / coastal stage, river discharge, wind and rainfall runoff), run on HEC-RAS separately for
-  each of the four subregions (West, Central, Southeast, Northeast). Each point shows the curve of
-  the subregion it lies in.
-
-- **Combined Compound AEP** — TC Compound and Non-TC Compound treated as independent sources: the annual chance of
-  exceeding a water level is 1 − (1 − P<sub>TC</sub>) × (1 − P<sub>Non-TC</sub>). It is never below
-  either curve and mostly follows TC at the longer return periods.
-
-**Cells** — every cell of the HEC-RAS mesh that has at least one curve can be selected: click
-anywhere on the map, wet or dry, and the nearest cell centre is picked. The background is the
-Combined Compound 100-yr **flood depth** (ft) from the AEP raster deliverable (Compound Combined TC
-and NTC, no bias correction, 50-ft cells), shown at up to ~38 m detail; uncoloured areas are dry at
-the 100-yr level. Depth includes permanent water (Gulf, lakes, channels). A curve is missing where
-that scenario never wets the cell. Only the curves of the cells near the click are downloaded.
-
-**Map layers** (layer control, top-right, off by default, loaded only when switched on):
-- **FEMA flood zones** — A (blue) and V (purple) zone extents, with the BFE range in the layer name.
-  The plot header shows the 100-yr BFE at the selected point.
-- **Combined Compound 100-yr wetted area** — full mesh, cells with at least half their area under
-  the Combined Compound 100-yr water level (includes permanent water).
-- **Combined Compound 100-yr WSE by model cell** — one colour per HEC-RAS cell (the value the plot
-  uses at 100-yr), for comparison with the depth raster.
+**Map layer** (layer control, top-right, off by default): **FEMA flood zones** — A (blue) and V
+(purple) zone extents, with the BFE range in the layer name. The plot header shows the 100-yr BFE
+at the selected point.
 
 *Draft, work-in-progress — see disclaimer at the bottom of the page.*
         """,
@@ -252,13 +241,14 @@ that scenario never wets the cell. Only the curves of the cells near the click a
 # -----------------------------------------------------------------------
 st.markdown(
     """
-**TC** = Tropical Cyclone; **Non-TC** = non-tropical events. Click anywhere on the coloured map to compare:
-- **TC Surge AEP (CPRA)** — surge + discharge + wind + no rainfall (645 CPRA ADCIRC storms rerun in HEC-RAS)
-- **TC Compound AEP** — surge + discharge + wind + rainfall runoff (10,000 runs, optimally sampled, ran on HEC-RAS)
-- **Non-TC Compound AEP** — surge + discharge + wind + rainfall runoff from synthetic non-tropical events, run on HEC-RAS per subregion
-- **Combined Compound AEP** — TC Compound and Non-TC Compound combined as independent sources (dashed)
+**DRAFT AEP raster deliverables** (FINAL, all corrections, no levee mask) — WSE = terrain + flood depth at each model cell. **TC** = Tropical Cyclone; **Non-TC** = non-tropical events. Click anywhere on the map to compare:
+- **Surge Only** — TC surge + discharge + wind, no rainfall
+- **Compound TC** — TC surge + discharge + wind + rainfall runoff
+- **Compound Non-TC** — non-tropical surge + discharge + wind + rainfall runoff
+- **Pluvial-Fluvial** — rainfall runoff and river flooding
+- **Combined Compound (TC + Non-TC)** — Compound TC and Compound Non-TC combined (dashed)
 
-**Map** — colours = Combined Compound 100-yr flood depth (AEP raster); a click selects the nearest model cell (any of them, not a sample). FEMA zones and the Combined 100-yr wetted area are in the layer control (top-right).
+**Map** — colours = Combined Compound 100-yr flood depth (DRAFT raster); a click selects the nearest model cell. FEMA zones are in the layer control (top-right).
 """
 )
 
@@ -325,7 +315,7 @@ def colour_bar_html(leg):
     sw = lambda c, a: f'<span style="display:inline-block;width:14px;height:12px;background:{c};opacity:{a};border:1px solid #888;vertical-align:middle"></span>'
     return f"""
 <div style="font-family:'Source Sans Pro',sans-serif;font-size:14px;color:#1A1A1A;display:flex;align-items:center;gap:14px;height:{COLOUR_BAR_PX - 8}px">
-  <div style="white-space:nowrap"><b>Combined Compound 100-yr flood depth</b> (ft)</div>
+  <div style="white-space:nowrap"><b>Combined Compound 100-yr flood depth</b> (ft, DRAFT)</div>
   <div style="flex:1;min-width:180px;position:relative;padding-bottom:16px">
     <div style="height:12px;border:1px solid #888;background:linear-gradient(to right, {stops})"></div>
     <div style="position:absolute;left:0;right:0;top:14px;font-size:12px">{ticks}</div>
@@ -342,13 +332,9 @@ with col_map, st.container(key="map_frame"):
 
         folium.TileLayer(
             tiles=DEPTH_TILES_URL, attr="LWI AEP rasters (The Water Institute)",
-            name="Combined Compound 100-yr flood depth (AEP raster)", overlay=True, control=True, show=True,
+            name="Combined Compound 100-yr flood depth (DRAFT AEP raster)", overlay=True, control=True, show=True,
             min_zoom=0, max_zoom=19, max_native_zoom=DEPTH["max_native_zoom"],
             min_native_zoom=DEPTH["min_zoom"], bounds=FULL["bounds"],
-        ).add_to(m)
-        folium.raster_layers.ImageOverlay(
-            image=WSE100_PNG_URL, bounds=FULL["bounds"], interactive=False, show=False,
-            name="Combined Compound 100-yr WSE by model cell (grey = less than half wet)",
         ).add_to(m)
         b = OVERLAYS["bounds"]
         fema_rng = OVERLAYS.get("fema_bfe_range", {})
@@ -356,11 +342,6 @@ with col_map, st.container(key="map_frame"):
         folium.raster_layers.ImageOverlay(
             image=FEMA_PNG_URL, bounds=b, interactive=False, show=False,
             name=f"FEMA flood zones (blue A, purple V; BFE {rng})",
-        ).add_to(m)
-        w = OVERLAYS["combined_100yr_wet"]
-        folium.raster_layers.ImageOverlay(
-            image=WET100_PNG_URL, bounds=b, interactive=False, show=False,
-            name=f"Combined Compound 100-yr wetted area (≥{w['wet_frac']:.0%} of cell wet)",
         ).add_to(m)
         folium.LayerControl().add_to(m)
 
@@ -448,22 +429,24 @@ for c in blk.columns:
     if "|" in c:
         key, rp = c.split("|")
         CURVES.setdefault(key, []).append((float(rp), c))
-aep_data = {key: {rp: (None if pd.isna(selected_row[c]) else float(selected_row[c])) for rp, c in sorted(CURVES[key])}
-            for key in ["CPRA_Base", "LWI_TC_Base", "LWI_NTC_Base", "LWI_Combined_Base"] if key in CURVES}
-
 COLOR_MAP = {
-    "CPRA_Base": dict(color="#1E88E5", dash="solid", width=3),
-    "LWI_TC_Base": dict(color="#F57C00", dash="solid", width=3),
-    "LWI_NTC_Base": dict(color="#2E7D32", dash="solid", width=3),
-    "LWI_Combined_Base": dict(color="#6A1B9A", dash="dash", width=3),
+    "Surge_Only": dict(color="#1E88E5", dash="solid", width=3),
+    "Compound_TC": dict(color="#F57C00", dash="solid", width=3),
+    "Compound_NTC": dict(color="#2E7D32", dash="solid", width=3),
+    "Pluvial_Fluvial": dict(color="#00897B", dash="dot", width=3),
+    "Combined": dict(color="#6A1B9A", dash="dash", width=3),
 }
 
 LABEL_MAP = {
-    "CPRA_Base": "TC Surge AEP (CPRA)",
-    "LWI_TC_Base": "TC Compound AEP",
-    "LWI_NTC_Base": "Non-TC Compound AEP",
-    "LWI_Combined_Base": "Combined Compound AEP",
+    "Surge_Only": "Surge Only",
+    "Compound_TC": "Compound TC",
+    "Compound_NTC": "Compound Non-TC",
+    "Pluvial_Fluvial": "Pluvial-Fluvial",
+    "Combined": "Combined Compound (TC + Non-TC)",
 }
+
+aep_data = {key: {rp: (None if pd.isna(selected_row[c]) else float(selected_row[c])) for rp, c in sorted(CURVES[key])}
+            for key in COLOR_MAP if key in CURVES}
 
 with col_plot, st.container(key="plot_frame"):
     _t0_plot = time.perf_counter()
@@ -534,7 +517,7 @@ with col_plot, st.container(key="plot_frame"):
             tickfont=dict(size=TICK_PX, color=TEXT_COLOR), tickangle=0,
             # Only a few labels: at this font size neighbours like 500/1000 or
             # 1000/5000 would overlap and Plotly would rotate every label to fit.
-            range=[np.log10(1.5), np.log10(10000)],
+            range=[np.log10(1.5), np.log10(3000)],
             tickvals=[2, 10, 100, 1000],
             ticktext=["2", "10", "100", "1000"],
         ),
@@ -557,6 +540,8 @@ with col_plot, st.container(key="plot_frame"):
     frame = dict(showline=True, mirror=True, linecolor=TEXT_COLOR, linewidth=1)
     fig.update_xaxes(**frame)
     fig.update_yaxes(**frame)
+    if not all_y_values:
+        st.info("This cell's centre is dry in every DRAFT raster at every return period (2–2,000 yr).")
     st.plotly_chart(fig, width='stretch')
     print(f"[TIMER] AEP plot build (JSON parse + plotly figure): "
           f"{time.perf_counter() - _t0_plot:.3f}s")
